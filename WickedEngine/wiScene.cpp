@@ -2563,6 +2563,64 @@ namespace wiScene
 			prev_transform.world_prev = transform.world;
 		});
 	}
+	// GG: a bone moved between two neighbouring keys in one step (a magazine put back in the gun between two frames of a
+	// reload, 2026-11-29) was blended halfway when a frame fell between them, drawn for that frame in mid air: a linear
+	// key pair inside the timeline whose step is over the floor (units for place and scale, degrees for turn) and
+	// gg_anim_keysnap_ratio times the smaller neighbouring step is sampled as a step. A hand's fast swing (under 90
+	// degrees a key) keeps blending. 0 blends as before (harness SET_ANIMKEYSNAP)
+	int gg_anim_keysnap = 1;
+	float gg_anim_keysnap_ratio = 4.0f;
+	float gg_anim_keysnap_place = 10.0f;
+	float gg_anim_keysnap_turn = 90.0f;
+	float gg_anim_keysnap_scale = 0.5f;
+	float gg_anim_keysnap_turncos = 0.7071068f; // cos(gg_anim_keysnap_turn / 2), set again by the harness with the turn
+	std::atomic<uint32_t> gg_anim_keysnap_count{ 0 };
+	// GG: a one-shot animation's timer held at its end (1), or run on past it as before (0; harness SET_ANIMONESHOT)
+	int gg_anim_oneshotclamp = 1;
+	static float gg_anim_keystep(const float* data, int stride, int a, int b)
+	{
+		const float* pa = data + a * stride;
+		const float* pb = data + b * stride;
+		if (stride == 4)
+		{
+			float d = std::abs(pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3]);
+			if (d > 1.0f) d = 1.0f;
+			return 2.0f * std::acos(d) * 57.29578f;
+		}
+		const float x = pb[0] - pa[0], y = pb[1] - pa[1], z = pb[2] - pa[2];
+		return std::sqrt(x * x + y * y + z * z);
+	}
+	static bool gg_anim_keysnap_pair(const AnimationDataComponent& data, AnimationComponent::AnimationChannel::Path path, int keyLeft, int keyRight)
+	{
+		if (gg_anim_keysnap == 0 || keyRight != keyLeft + 1) return false;
+		int stride = 3;
+		float floor = gg_anim_keysnap_place;
+		if (path == AnimationComponent::AnimationChannel::Path::ROTATION) { stride = 4; floor = gg_anim_keysnap_turn; }
+		else if (path == AnimationComponent::AnimationChannel::Path::SCALE) floor = gg_anim_keysnap_scale;
+		else if (path != AnimationComponent::AnimationChannel::Path::TRANSLATION) return false;
+		const int keys = (int)data.keyframe_times.size();
+		// only inside the timeline, keys on both sides: its first key is often a model's bind pose
+		if (keyLeft < 1 || keyRight + 1 >= keys || data.keyframe_data.size() < (size_t)keys * stride) return false;
+		const float* p = data.keyframe_data.data();
+		const float* pa = p + keyLeft * stride;
+		const float* pb = p + keyRight * stride;
+		if (stride == 4)
+		{
+			if (std::abs(pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3]) > gg_anim_keysnap_turncos) return false;
+		}
+		else
+		{
+			const float x = pb[0] - pa[0], y = pb[1] - pa[1], z = pb[2] - pa[2];
+			if (x * x + y * y + z * z < floor * floor) return false;
+		}
+		const float step = gg_anim_keystep(p, stride, keyLeft, keyRight);
+		const float before = gg_anim_keystep(p, stride, keyLeft - 1, keyLeft);
+		const float after = gg_anim_keystep(p, stride, keyRight, keyRight + 1);
+		if (step < gg_anim_keysnap_ratio * (before < after ? before : after)) return false;
+		gg_anim_keysnap_count.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+
 	void Scene::RunAnimationUpdateSystem(wiJobSystem::context& ctx)
 	{
 #ifdef GGREDUCED
@@ -2749,7 +2807,11 @@ OPTICK_EVENT();
 							transform = *target_transform;
 						}
 
-						switch (sampler.mode)
+						AnimationComponent::AnimationSampler::Mode gg_mode = sampler.mode;
+						if (gg_mode == AnimationComponent::AnimationSampler::Mode::LINEAR && gg_anim_keysnap != 0 && keyRight == keyLeft + 1 &&
+							animation.timer > left && animation.timer < animationdata->keyframe_times[keyRight] && gg_anim_keysnap_pair(*animationdata, channel.path, keyLeft, keyRight))
+							gg_mode = AnimationComponent::AnimationSampler::Mode::STEP;
+						switch (gg_mode)
 						{
 						default:
 						case AnimationComponent::AnimationSampler::Mode::STEP:
@@ -3051,6 +3113,13 @@ OPTICK_EVENT();
 				if (animation.IsPlaying())
 				{
 					animation.timer += dt * animation.speed;
+					// GG: a one-shot animation stops at its end: past it the next frame drew a pose of the next clip on the timeline
+					// before the game moved on (a dry fire's last frame, 2026-11-29)
+					if (gg_anim_oneshotclamp && !animation.IsLooped())
+					{
+						if (animation.speed > 0 && animation.timer > animation.end) animation.timer = animation.end;
+						else if (animation.speed < 0 && animation.timer < animation.start) animation.timer = animation.start;
+					}
 				}
 
 #ifdef GGREDUCED
@@ -6234,3 +6303,28 @@ OPTICK_EVENT();
 
 }
 
+// GG: the harness's SET_ANIMKEYSNAP (AutomationHarness.cpp)
+int wiScene_gg_anim_keysnap_get ( float* pRatio, float* pPlace, float* pTurn, float* pScale, unsigned* pCount )
+{
+	if ( pRatio ) *pRatio = wiScene::gg_anim_keysnap_ratio;
+	if ( pPlace ) *pPlace = wiScene::gg_anim_keysnap_place;
+	if ( pTurn ) *pTurn = wiScene::gg_anim_keysnap_turn;
+	if ( pScale ) *pScale = wiScene::gg_anim_keysnap_scale;
+	if ( pCount ) *pCount = wiScene::gg_anim_keysnap_count.load();
+	return wiScene::gg_anim_keysnap;
+}
+void wiScene_gg_anim_keysnap_set ( int on, float ratio, float place, float turn, float scale, int all )
+{
+	wiScene::gg_anim_keysnap = on;
+	if ( !all ) return;
+	wiScene::gg_anim_keysnap_ratio = ratio;
+	wiScene::gg_anim_keysnap_place = place;
+	wiScene::gg_anim_keysnap_turn = turn;
+	wiScene::gg_anim_keysnap_scale = scale;
+	wiScene::gg_anim_keysnap_turncos = std::cos(turn * 0.5f / 57.29578f);
+}
+int wiScene_gg_anim_oneshotclamp ( int iSet )
+{
+	if ( iSet >= 0 ) wiScene::gg_anim_oneshotclamp = iSet ? 1 : 0;
+	return wiScene::gg_anim_oneshotclamp;
+}
