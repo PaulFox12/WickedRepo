@@ -397,8 +397,10 @@ namespace wiAudio
 				assert(0);
 				return false;
 			}
-			memcpy(&soundinternal->wfx, data + dwChunkPosition, dwChunkSize);
+			// fmt chunk can be longer than WAVEFORMATEX (WAVE_FORMAT_EXTENSIBLE is 40 bytes), only take what fits
+			memcpy(&soundinternal->wfx, data + dwChunkPosition, std::min((size_t)dwChunkSize, sizeof(WAVEFORMATEX)));
 			soundinternal->wfx.wFormatTag = WAVE_FORMAT_PCM;
+			soundinternal->wfx.cbSize = 0;
 
 			success = FindChunk(data, fourccDATA, dwChunkSize, dwChunkPosition);
 			if (!success)
